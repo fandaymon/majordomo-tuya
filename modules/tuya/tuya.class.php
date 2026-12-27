@@ -579,17 +579,22 @@ class tuya extends module
       }
       if (function_exists('net_get_interfaces')) {
          $interfaces = net_get_interfaces();
+         $candidates = array();
          foreach ($interfaces as $info) {
             if (empty($info['unicast'])) { continue; }
             foreach ($info['unicast'] as $address) {
                if (!empty($address['address'])) {
                   $addr = $address['address'];
                   if ($addr !== '::1' && strpos($addr, '127.') !== 0) {
-                     return $addr;
+                     $candidates[] = $addr;
                   }
                }
             }
          }
+         foreach ($candidates as $addr) {
+            if (strpos($addr, ':') === false) { return $addr; }
+         }
+         if (!empty($candidates)) { return $candidates[0]; }
       }
       $hostname = gethostname();
       $ip = ($hostname !== false) ? gethostbyname($hostname) : '';
