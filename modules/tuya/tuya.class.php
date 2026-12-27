@@ -595,22 +595,7 @@ class tuya extends module
          $ip = '';
       }
       if ($ip === '') {
-         // Фолбэк: адреса интерфейсов из sysfs (Linux)
-         $netDir = '/sys/class/net';
-         if (is_dir($netDir)) {
-            $entries = scandir($netDir);
-            foreach ($entries as $if) {
-               if ($if === '.' || $if === '..') { continue; }
-               $addrFile = $netDir . '/' . $if . '/address';
-               if (is_readable($addrFile)) {
-                  $addr = trim((string)file_get_contents($addrFile));
-                  if ($addr !== '') { $ip = $addr; break; }
-               }
-            }
-         }
-      }
-      if ($ip === '') {
-         // Последний фолбэк: вывод hostname -I
+         // Фолбэк: вывод hostname -I
          $ipOut = trim((string)exec('hostname -I'));
          if ($ipOut !== '') {
             $ips = explode(' ', $ipOut);
