@@ -582,8 +582,11 @@ class tuya extends module
          foreach ($interfaces as $info) {
             if (!empty($info['flags']['UP']) && empty($info['flags']['LOOPBACK'])) {
                foreach ($info['unicast'] as $address) {
-                  if (!empty($address['address']) && $address['address'] !== '127.0.0.1') {
-                     return $address['address'];
+                  if (!empty($address['address'])) {
+                     $addr = $address['address'];
+                     if ($addr !== '::1' && strpos($addr, '127.') !== 0) {
+                        return $addr;
+                     }
                   }
                }
             }
