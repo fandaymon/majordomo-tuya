@@ -191,6 +191,11 @@ if ($tab == 'scene') {
    } 
    $qry .= "INSTR(DEV_ID,'_')=0 AND TYPE !='scene' AND IR_FLAG=0 ";
 
+   // Фильтр по выбранному дому (если указан в настройках модуля)
+   if (!empty($this->config['TUYA_SELECTED_HOME'])) {
+      $qry .= " AND GID_ID='" . DBSafe($this->config['TUYA_SELECTED_HOME']) . "'";
+   }
+
    $res = SQLSelect("SELECT * FROM tudevices WHERE $qry ORDER BY $sortby_tudevices");
    $last_i = 0;
 

@@ -63,6 +63,22 @@
             </div>
             <div class="form-group">
                <label class="control-label col-lg-6">
+                  Дом Tuya (фильтр устройств)
+                  <span class='support-hover' tabindex="1" data-title="Выберите дом, устройства которого будут отображаться в списке. Если не выбрано — показываются устройства всех домов.">
+                     <i class="glyphicon glyphicon-info-sign"></i>
+                  </span>
+               </label>
+               <div class="col-lg-4">
+                 <select name="tuya_selected_home" class="form-control">
+                    <option value="">— все дома —</option>
+                    [#begin TUYA_HOMES#]
+                       <option value="[#groupId#]" [#if SELECTED#]selected[#endif#]>[#name#]</option>
+                    [#end TUYA_HOMES#]
+                 </select>
+               </div>
+            </div>
+            <div class="form-group">
+               <label class="control-label col-lg-6">
                   Тип программы управления
                   <span class='support-hover' tabindex="1" data-title="Название программы, которая управляет устройствами Tuya"><i class="glyphicon glyphicon-info-sign"></i></span>
                </label>

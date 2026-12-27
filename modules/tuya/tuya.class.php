@@ -171,6 +171,26 @@ class tuya extends module
       $out['TUYA_IOT'] = $this->config['TUYA_IOT'];
       $out['TUYA_CLIENT_ID'] = $this->config['TUYA_CLIENT_ID'];
       $out['TUYA_CLIENT_SECRET'] = $this->config['TUYA_CLIENT_SECRET'];
+      $out['TUYA_SELECTED_HOME'] = $this->config['TUYA_SELECTED_HOME'];
+      $out['TUYA_HOMES'] = array();
+      if (!empty($this->config['TUYA_WEB']) && !empty($this->config['TUYA_SID'])) {
+         try {
+            $apiResult = $this->TuyaWebRequest(['action'=> 'tuya.m.location.list',
+                                                 'requiresSID'=> 1]);
+            $result=json_decode($apiResult , true);
+            if (is_array($result) && !empty($result['result'])) {
+               $out['TUYA_HOMES'] = $result['result'];
+            }
+         } catch (Throwable $e) {
+            debmes('Tuya homes list error: ' . $e->getMessage());
+         }
+      }
+      // Помечаем выбранный дом для шаблона (парсер не умеет сравнивать два поля)
+      if (!empty($out['TUYA_HOMES'])) {
+         foreach ($out['TUYA_HOMES'] as $hk => $home) {
+            $out['TUYA_HOMES'][$hk]['SELECTED'] = (isset($home['groupId']) && $home['groupId'] == $this->config['TUYA_SELECTED_HOME']) ? 1 : 0;
+         }
+      }
 
       if ($this->view_mode=='update_settings') {
 
@@ -233,6 +253,9 @@ class tuya extends module
          
          global $tuya_cycle_debug;
          $this->config['TUYA_CYCLE_DEBUG'] = $tuya_cycle_debug;
+
+         global $tuya_selected_home;
+         $this->config['TUYA_SELECTED_HOME'] = $tuya_selected_home;
 
          if ($this->config['TUYA_HA']) {
             $token=json_decode($this->getToken($tuya_username,$tuya_passwd,$tuya_bztype,$tuya_ccode));
