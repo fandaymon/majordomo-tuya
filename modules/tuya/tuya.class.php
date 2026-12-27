@@ -580,13 +580,12 @@ class tuya extends module
       if (function_exists('net_get_interfaces')) {
          $interfaces = net_get_interfaces();
          foreach ($interfaces as $info) {
-            if (!empty($info['flags']['UP']) && empty($info['flags']['LOOPBACK'])) {
-               foreach ($info['unicast'] as $address) {
-                  if (!empty($address['address'])) {
-                     $addr = $address['address'];
-                     if ($addr !== '::1' && strpos($addr, '127.') !== 0) {
-                        return $addr;
-                     }
+            if (empty($info['unicast'])) { continue; }
+            foreach ($info['unicast'] as $address) {
+               if (!empty($address['address'])) {
+                  $addr = $address['address'];
+                  if ($addr !== '::1' && strpos($addr, '127.') !== 0) {
+                     return $addr;
                   }
                }
             }
