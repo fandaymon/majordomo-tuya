@@ -45,13 +45,13 @@
      var online_control=document.getElementById('tuonline'+obj.EVENT_DATA.VALUE.ID)
      if (obj.EVENT_DATA.VALUE.VALUE==1) {
       online_control.className="label label-success";
-      online_control.title="Online";
-      online_control.innerHTML="Online";
+      online_control.title="<#LANG_TUYA_ONLINE#>";
+      online_control.innerHTML="<#LANG_TUYA_ONLINE#>";
 
      } else {
       online_control.className="label label-warning";
-      online_control.title="Offline";
-      online_control.innerHTML="Offline";
+      online_control.title="<#LANG_TUYA_OFFLINE#>";
+      online_control.innerHTML="<#LANG_TUYA_OFFLINE#>";
 
      } 
 
@@ -62,14 +62,14 @@
  </script>
  
 <div style="text-align:right; margin-top: 10px;margin-bottom: 10px;">
-   <a href="javascript:scan();" class="btn btn-default"><i class="glyphicon glyphicon-search"></i> Сканировать</a>
+   <a href="javascript:scan();" class="btn btn-default"><i class="glyphicon glyphicon-search"></i> <#LANG_TUYA_SCAN#></a>
    <a href="?view_mode=edit_tudevices&data_source=<#DATA_SOURCE#>" class="btn btn-default"><i class="glyphicon glyphicon-plus"></i> <#LANG_ADD#></a>
 </div>
 
 <div id="scanInfo" style="display:none;">
 			<div id="info" style="word-wrap:break-word"></div>
 			<div style="text-align: left; margin-top: 10px; margin-bottom: 10px;">
-			<button id="scanButton" type="button" class="btn btn-success" onclick="javascript:hideScanInfo();" style="display:none;">Закрыть</button>
+			<button id="scanButton" type="button" class="btn btn-success" onclick="javascript:hideScanInfo();" style="display:none;"><#LANG_TUYA_CLOSE#></button>
 			</div>
 </div>
 
@@ -79,7 +79,7 @@
       scan.style.display = "block";
       
 	    var url="/ajax/tuya.html?op=scan";
-		$("#info").html('Сканируем сеть <img src="../templates/tuya/img/arrows.gif">');
+		$("#info").html('<#LANG_TUYA_SCAN_IN_PROGRESS#> <img src="../templates/tuya/img/arrows.gif">');
         $.ajax({
             url: url
         }).done(function(data) {
@@ -126,8 +126,8 @@
                      <!--#
                      <th>IP</th>
                      #-->
-                     <th>Online</th>
-                     <th>Статус</th>
+                     <th><#LANG_TUYA_ONLINE#></th>
+                     <th><#LANG_TUYA_STATUS#></th>
                      <th>&nbsp;</th>
                   </tr>
                   <tbody>
@@ -173,15 +173,15 @@
                      <td style="vertical-align:middle;text-align:center">
 
                      [#if ONLINE==1#]
-                        <span id="tuonline[#ID#]" class="label label-success" title="Device Online">Online</span>
+                        <span id="tuonline[#ID#]" class="label label-success" title="<#LANG_TUYA_ONLINE#>"><#LANG_TUYA_ONLINE#></span>
                      [#else#]
-                        <span id="tuonline[#ID#]" class="label label-warning" title="Device Offline">Offline</span>
+                        <span id="tuonline[#ID#]" class="label label-warning" title="<#LANG_TUYA_OFFLINE#>"><#LANG_TUYA_OFFLINE#></span>
                      [#endif#]
                      <div style="font-size:0.8em;">
                      <b>
-                        [#if STATUS==0#]Cloud[#endif#]
-                        [#if STATUS==1#]LAN[#endif#]
-                        [#if STATUS==2#]MQTT[#endif#]
+                        [#if STATUS==0#]<#LANG_TUYA_MODE_CLOUD#>[#endif#]
+                        [#if STATUS==1#]<#LANG_TUYA_MODE_LAN#>[#endif#]
+                        [#if STATUS==2#]<#LANG_TUYA_MODE_MQTT#>[#endif#]
                      </b>
                      </div>
                      </td>
@@ -212,7 +212,7 @@
                            [#if "<#ACTION#>"=="admin"#]
                               <a href="?data_source=<#DATA_SOURCE#>&view_mode=edit_tudevices&id=[#ID#]" class="btn btn-default" title="<#LANG_EDIT#>"><i class="glyphicon glyphicon-pencil"></i></a>
                            <a href="?data_source=<#DATA_SOURCE#>&view_mode=edit_tudevices&id=[#ID#]&tab=data" class="btn btn-default" title="<#LANG_DATA#>"><i class="glyphicon glyphicon-th-list"></i></a>
-                              <a href="?data_source=<#DATA_SOURCE#>&view_mode=delete_tudevices&id=[#ID#]" onClick="return confirm('<#LANG_ARE_YOU_SURE#>')" class="btn btn-default" title="Удалить"><i class="glyphicon glyphicon-remove"></i></a>
+                              <a href="?data_source=<#DATA_SOURCE#>&view_mode=delete_tudevices&id=[#ID#]" onClick="return confirm('<#LANG_ARE_YOU_SURE#>')" class="btn btn-default" title="<#LANG_DELETE#>"><i class="glyphicon glyphicon-remove"></i></a>
                            [#endif ACTION#]
                         </div>
                      </td>

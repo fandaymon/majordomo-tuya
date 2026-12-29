@@ -66,13 +66,13 @@ while (1) {
         $latest_check = time();
         setGlobal((str_replace('.php', '', basename(__FILE__))) . 'Run', time(), 1);
 		if ($cycle_debug) {
-			echo 'Запуск проверки статуса ' . date('H:i:s') .  PHP_EOL;
+			echo $tuya_module->t('TUYA_LOG_STATUS_CHECK', 'Status check started') . ' ' . date('H:i:s') .  PHP_EOL;
 		}	
 
         foreach ($devices as $device) {
             if ($cycle_debug) {
                 debmes(date('H:i:s') . ' Tuya: Get Local Status ' .$device['TITLE'] );
-                echo 'Запуск проверки статуса ' . $device['TITLE'].' ' .date('H:i:s') .  PHP_EOL;
+                echo $tuya_module->t('TUYA_LOG_STATUS_CHECK', 'Status check started') . ' ' . $device['TITLE'].' ' .date('H:i:s') .  PHP_EOL;
 
             }    
 
