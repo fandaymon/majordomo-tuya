@@ -1,5 +1,11 @@
 <?php
 
+if (defined('DIR_MODULES')) {
+	include_once(DIR_MODULES . 'tuya/tuya_text.inc.php');
+} else {
+	include_once(dirname(__FILE__) . '/../modules/tuya/tuya_text.inc.php');
+}
+
 function Tuya_Web_Stats($device_id, $dp_id=17, $gw_id='') {
 	include_once(DIR_MODULES . 'tuya/tuya.class.php');
 	$tuya_module = new tuya();
@@ -117,7 +123,7 @@ function TuyaDoorUser($device_id, $id) {
 			}
 		}
 	}
-	return 'Неизвестный';	
+	return function_exists('tuya_text') ? tuya_text('TUYA_UNKNOWN', 'Unknown') : 'Unknown';
 }	
 
 function TuyaScene($rule_id) {

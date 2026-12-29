@@ -11,6 +11,7 @@
 Define('TUYA_LOCAL_PORT', 9898);
 Define('TUYA_WEB','https://px1.tuyaeu.com');
 
+include_once(dirname(__FILE__) . '/tuya_text.inc.php');
 
 class tuya extends module
 {
@@ -27,6 +28,16 @@ class tuya extends module
       $this->title = 'Tuya smarthome';
       $this->module_category = '<#LANG_SECTION_DEVICES#>';
       $this->checkInstalled();
+   }
+
+   /**
+    * Localized module text with English fallback.
+    *
+    * @access public
+    */
+   function t($key, $default = '')
+   {
+      return tuya_text($key, $default);
    }
 
    /**
@@ -182,7 +193,7 @@ class tuya extends module
                $out['TUYA_HOMES'] = $result['result'];
             }
          } catch (Throwable $e) {
-            debmes('Tuya homes list error: ' . $e->getMessage());
+            debmes(sprintf($this->t('TUYA_LOG_HOMES_ERROR', 'Tuya homes list error: %s'), $e->getMessage()));
          }
       }
       // Помечаем выбранный дом для шаблона (парсер не умеет сравнивать два поля)
@@ -471,7 +482,7 @@ class tuya extends module
       socket_set_option($socket_v35, SOL_SOCKET, SO_RCVTIMEO, array("sec" => 2, "usec" => 0));
       socket_set_option($socket_v35, SOL_SOCKET, SO_BROADCAST, 1); // Включаем широковещание
   
-      echo '<H4>В локальной сети найдены следующие устройства:</H2>';
+      echo '<H4>' . $this->t('TUYA_SCAN_FOUND', 'The following devices were found on the local network:') . '</H2>';
       echo '<table>';
   
       $start_time = time();
@@ -628,7 +639,7 @@ class tuya extends module
                   'DEV_ID' => $dev_id,
                   'DEV_IP' => $ip,
                   'TUYA_VER' => $protocol,
-                  'TITLE' => 'Новое Tuya устройство (' . $dev_id . ')'
+                  'TITLE' => sprintf($this->t('TUYA_NEW_DEVICE', 'New Tuya device (%s)'), $dev_id)
               );
               SQLInsert('tudevices', $new_device);
           }
@@ -680,7 +691,7 @@ class tuya extends module
    }
 
    function infoScene($dev_id) {
-      debmes('Info Scene running');
+      debmes($this->t('TUYA_LOG_INFO_SCENE', 'Info Scene running'));
       $this->getConfig();
       if ($this->config['TUYA_WEB']) {
          $apiResult = $this->TuyaWebRequest(['action'=> 'tuya.m.location.list',
@@ -699,7 +710,7 @@ class tuya extends module
          
          if ($result['result']) {
             foreach($result['result'] as $scene) {
-               debmes('Scene: ' . $scene['id']);
+               debmes(sprintf($this->t('TUYA_LOG_SCENE', 'Scene: %s'), $scene['id']));
                if ($scene['id'] == $dev_id) {
                   foreach($scene['actions'] as $action) {
                      echo var_dump($action);
@@ -767,7 +778,7 @@ class tuya extends module
          //debmes($token->responseStatus);
          if (isset($token->responseStatus) && $token->responseStatus === 'error') {
             $message = $token->responseMsg;
-            debmes("Can't get tooken: ". $message);
+            debmes(sprintf($this->t('TUYA_LOG_TOKEN_FAILED', 'Could not get token: %s'), $message));
          }
          $this->config['TUYA_ACCESS_TOKEN']=$token->access_token;
          $this->config['TUYA_REFRESH_TOKEN']=$token->refresh_token;
@@ -1012,7 +1023,7 @@ class tuya extends module
    $have_crc = hash_hmac('sha256', hex2bin(substr($data, 0, strlen($data)-8-64)), $local_key);
    
    if ($have_crc != $crc) {
-    DebMes('Device '.$dev_id.'. Wrong CRC');
+    DebMes(sprintf($this->t('TUYA_LOG_WRONG_CRC', 'Device %s. Wrong CRC'), $dev_id));
    } 
    
    $payload = openssl_decrypt(hex2bin($payload), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA );
@@ -1021,7 +1032,7 @@ class tuya extends module
    $have_hmac =  bin2hex(substr($payload, 16, 32));
    
    if ($hmac_check != $have_hmac) {
-      DebMes('Device '.$dev_id.'. Wrong HMAC');
+      DebMes(sprintf($this->t('TUYA_LOG_WRONG_HMAC', 'Device %s. Wrong HMAC'), $dev_id));
    } 
    
    // Encrypt remote_nonce and send SESS_KEY_NEG_FINISH
@@ -1038,7 +1049,7 @@ class tuya extends module
    $send=socket_send($socket, $payload, strlen($payload), 0);
 
    if ($send!=strlen($payload)) {
-      DebMes ( date('y-m-d h:i:s') . ' sended '.$send .' from ' .strlen($payload) . 'ip' . $local_ip);
+      DebMes(sprintf($this->t('TUYA_LOG_SEND_ERROR', 'Failed to send data. %s'), date('y-m-d h:i:s') . ' sent ' . $send . ' from ' . strlen($payload) . ', IP ' . $local_ip));
    }
       
    
@@ -1150,7 +1161,7 @@ class tuya extends module
    // Handshake
    $sessionKey = $this->negotiateSessionKey($local_key, $dev_id, $sock);
    if (!$sessionKey) {
-       debmes("Handshake failed. Dev ID=" . $dev_id);
+       debmes(sprintf($this->t('TUYA_LOG_HANDSHAKE_FAILED', 'Handshake failed. Dev ID=%s'), $dev_id));
    }
 
    if ($command == 'STATUS') {
@@ -1234,7 +1245,7 @@ class tuya extends module
    $hmacExpected = hash_hmac('sha256', $localNonce, $local_key, true);
 
    if ($hmacExpected !== $hmacReceived) {
-      debmes("HMAC mismatch. Dev ID = " . $dev_id);
+      debmes(sprintf($this->t('TUYA_LOG_HMAC_MISMATCH', 'HMAC mismatch. Dev ID=%s'), $dev_id));
       return '';
    }
 
@@ -1375,7 +1386,7 @@ class tuya extends module
    $contents = file_get_contents($sURL, false, $context);
    $result=json_decode($contents);
    if ($result->header->code != 'SUCCESS') {
-    debmes('Tuya HA Web Error:'.$result->header->msg);
+    debmes(sprintf($this->t('TUYA_LOG_HA_ERROR', 'Tuya HA Web Error: %s'), $result->header->msg));
     return;
    } 
    foreach ($result->payload->devices as $device) {
@@ -1533,7 +1544,7 @@ class tuya extends module
 
      $result=json_decode($apiResult , true);
      if (!$result['success']) {
-         debmes('Ошибка получения PublicKey:' . $result['errorCode']);
+         debmes(sprintf($this->t('TUYA_LOG_PUBLIC_KEY_ERROR', 'Error getting PublicKey: %s'), $result['errorCode']));
          return;
      }    
      $n= $result["result"]["publicKey"];
@@ -1545,7 +1556,7 @@ class tuya extends module
       try {
        $encryptedPass = TuyaRsa::powMod($n, $e, $data);
       } catch (Exception $ex) {
-       DebMes('Tuya RSA error: ' . $ex->getMessage(), 'tuya_error');
+       DebMes(sprintf($this->t('TUYA_LOG_RSA_ERROR', 'Tuya RSA error: %s'), $ex->getMessage()), 'tuya_error');
        return;
       }
      $apiResult = $this->TuyaWebRequest(['action'=> 'tuya.m.user.email.password.login',
@@ -1558,7 +1569,7 @@ class tuya extends module
                                           'requiresSID'=> 0],'2.0');
      $result=json_decode($apiResult , true); 
      if (!$result['success']) {
-         debmes('Не смог получить СИД. Ошибка:' . $result['errorCode']);
+         debmes(sprintf($this->t('TUYA_LOG_SID_ERROR', 'Could not get SID. Error: %s'), $result['errorCode']));
       } else {  
          $this->config['TUYA_SID'] = $result['result']['sid'];
          $this->config['TUYA_UID'] = $result['result']['uid'];
@@ -1983,7 +1994,7 @@ class tuya extends module
                                           
       $result=json_decode($apiResult , true);
       if (!$result['success']) {
-         debmes('Ошибка изменения статуса:' . $result['errorCode'], 'tuya');
+         debmes(sprintf($this->t('TUYA_LOG_STATUS_ERROR', 'Error changing status: %s'), $result['errorCode']), 'tuya');
       
       }   
       
@@ -2139,7 +2150,7 @@ class tuya extends module
       $result = $this->Tuya_IOT_GET('/v1.0/token?grant_type=1', True);
 
       if (!$result->success) {
-          debmes("Can't login to IOT cloud.".$result->msg);
+          debmes(sprintf($this->t('TUYA_LOG_IOT_LOGIN_ERROR', 'Could not log in to IOT cloud. %s'), $result->msg));
           return;
       }
       
@@ -2185,7 +2196,7 @@ class tuya extends module
       $token =  $this->Tuya_IOT_GET($url, '', true);
       
       if (!$token->success) {
-         debmes("Can't refresh token for IOT ".$token->msg);
+         debmes(sprintf($this->t('TUYA_LOG_IOT_REFRESH_ERROR', 'Could not refresh IOT token: %s'), $token->msg));
          $token = $this->Tuya_IOT_Login();
       } else {   
          $this->config['TUYA_ACCESS_TOKEN'] = $token->result->access_token;
