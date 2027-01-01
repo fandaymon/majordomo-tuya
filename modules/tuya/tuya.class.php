@@ -959,7 +959,776 @@ class tuya extends module
   }
 
 
-  function TuyaLocalMsg34($command, $dev_id, $local_key, $local_ip, $dps, $cid, $dps12='') {
+  // ==== Сессионный транспорт Tuya Local (3.4 / 3.5) ====
+  // Сессия = живое TCP-соединение + согласованный session key.
+  // Открывается один раз (handshake), переиспользуется при опросе,
+  // перевыполняется только при обрыве связи.
+
+  // ==== SeqNo сессии (3.4/3.5, защита от replay) ====
+  // Устройство запоминает последний принятый seqno клиента: пакет с
+  // seqno <= последнего - повтор/атака, сессия рвётся (RST). Поэтому seqno
+  // строго растёт на КАЖДЫЙ отправленный пакет (0x09/0x0d/0x10/0x12):
+  // handshake использовал 1 и 2, дальше - 3,4,5,...
+  // Дополнительно запоминаем seqno, который присылает само устройство
+  // (dev_seqno, в т.ч. из push-кадров): следующий исходящий не должен быть
+  // меньше него.
+  function tuyaSessionNextSeq(&$session) {
+   $base = isset($session['seqno']) ? (int)$session['seqno'] : 2;
+   if (isset($session['dev_seqno']) and (int)$session['dev_seqno'] > $base) {
+      $base = (int)$session['dev_seqno'];
+   }
+   $session['seqno'] = $base + 1;
+   return $session['seqno'];
+  }
+
+  // Запомнить seqno из входящего кадра (3.4: байты 4-7 заголовка;
+  // 3.5: байты 6-9 - после magic и return-code)
+  function tuyaSessionObserveSeq(&$session, $buf) {
+   if (!is_array($session) or !is_string($buf) or $buf === '') return;
+   $seq = 0;
+   if (isset($session['version']) and $session['version'] == '3.5') {
+      if (strlen($buf) >= 10) $seq = unpack('N', substr($buf, 6, 4))[1];
+   } else {
+      if (strlen($buf) >= 8) $seq = unpack('N', substr($buf, 4, 4))[1];
+   }
+   if ($seq > 0 and (!isset($session['dev_seqno']) or $seq > (int)$session['dev_seqno'])) {
+      $session['dev_seqno'] = $seq;
+   }
+  }
+
+  // Закрыть сессию (любой версии)
+  function TuyaLocalSessionClose(&$session) {
+   if (!is_array($session) || empty($session['socket'])) return;
+   // PHP 8: socket_create() возвращает объект Socket, PHP 7 - resource
+   if (is_object($session['socket']) or is_resource($session['socket'])) {
+      @socket_close($session['socket']);
+   }
+   $session['socket'] = null;
+   $session['alive'] = false;
+  }
+
+  // Прочитать отложенные push-сообщения устройства (неблокирующе).
+  // Возвращает массив расшифрованных открыток (возможно пустой).
+  function TuyaLocalReadPush(&$session) {
+   if (!is_array($session) || empty($session['version'])) return array();
+   if ($session['version'] == '3.4') return $this->TuyaLocalSessionPush34($session);
+   if ($session['version'] == '3.5') return $this->TuyaLocalSessionPush35($session);
+   if ($session['version'] == '3.3') return $this->TuyaLocalSessionPush33($session);
+   return array();
+  }
+
+  // Push-кадры 3.4 (неблокирующий poll + кадр за кадром)
+  function TuyaLocalSessionPush34(&$session) {
+   $result = array();
+   if (!is_array($session) || empty($session['alive']) || empty($session['socket'])) {
+      return $result;
+   }
+   $socket = $session['socket'];
+   $guard = 0;
+   while ($guard++ < 8) {
+      $read = array($socket);
+      $write = array();
+      $except = array();
+      $n = @socket_select($read, $write, $except, 0, 0);
+      if ($n === false || $n === 0) break;
+      $buf = $this->socket_read_tuya($socket);
+      if ($buf === false || $buf === '') {
+         $session['alive'] = false;
+         break;
+      }
+      $this->tuyaSessionObserveSeq($session, $buf);
+      $dec = openssl_decrypt(substr($buf, 20, -36), 'AES-128-ECB', $session['key'], OPENSSL_RAW_DATA);
+      if ($dec !== false && $dec !== '') {
+         $result[] = $dec;
+      }
+   }
+   return $result;
+  }
+
+  // Push-кадры 3.5 (неблокирующий poll + кадр за кадром)
+  function TuyaLocalSessionPush35(&$session) {
+   $result = array();
+   if (!is_array($session) || empty($session['alive']) || empty($session['socket'])) {
+      return $result;
+   }
+   $sock = $session['socket'];
+   $guard = 0;
+   while ($guard++ < 8) {
+      $read = array($sock);
+      $write = array();
+      $except = array();
+      $n = @socket_select($read, $write, $except, 0, 0);
+      if ($n === false || $n === 0) break;
+      $frame = $this->socket_read_tuya35($sock);
+      if ($frame === false) {
+         $session['alive'] = false;
+         break;
+      }
+      $this->tuyaSessionObserveSeq($session, $frame);
+      $dec = $this->decodeMessage35($frame, $session['key']);
+      if ($dec === false || $dec === null) continue;
+      $result[] = str_replace("\x00", "", $dec);
+   }
+   return $result;
+  }
+
+  // Push-кадры 3.3 (неблокирующий poll + кадр за кадром). Сначала отдаём
+  // буфер push-кадров, встретившихся при чтении ответов на команды
+  // (push может прийти между запросом и ответом). Payload push-кадра
+  // 3.3 расшифровывается со смещением 35 (заголовок 16 + префикс "3.3\0.."
+  // 15 + 4 служебных байта), обычный ответ статуса - со смещения 20.
+  function TuyaLocalSessionPush33(&$session) {
+   $result = array();
+   if (!is_array($session) || empty($session['alive']) || empty($session['socket'])) {
+      return $result;
+   }
+   if (!empty($session['push_buffer']) and is_array($session['push_buffer'])) {
+      $result = $session['push_buffer'];
+      $session['push_buffer'] = array();
+   }
+   $socket = $session['socket'];
+   $guard = 0;
+   while ($guard++ < 8) {
+      $read = array($socket);
+      $write = array();
+      $except = array();
+      $n = @socket_select($read, $write, $except, 0, 0);
+      if ($n === false || $n === 0) break;
+      $buf = $this->socket_read_tuya($socket);
+      if ($buf === false || $buf === '') {
+         $session['alive'] = false;
+         break;
+      }
+      $this->tuyaSessionObserveSeq($session, $buf);
+      $cmd = (strlen($buf) >= 12) ? unpack('N', substr($buf, 8, 4))[1] : 0;
+      $dec = openssl_decrypt(substr($buf, ($cmd == 8) ? 35 : 20, -8), 'AES-128-ECB', $session['key'], OPENSSL_RAW_DATA);
+      if ($dec !== false && $dec !== '') {
+         $result[] = $dec;
+      }
+   }
+   return $result;
+  }
+
+  // Открыть постоянную сессию 3.3. Handshake у 3.3 нет: сессия - это просто
+  // открытое TCP-соединение, ключ сессии = LOCAL_KEY устройства. Команды
+  // STATUS (0x0a) / SET (0x07) / ALTSTATUS (0x0d) / HEART_BEAT (0x09) идут
+  // в это же соединение с растущим seqno (устройство эхо-подтверждает seqno
+  // в ответах, тупиковые повторы не нужны и вредны - см. tuyaSessionNextSeq).
+  // $existing_socket - уже подключённый сокет из пула проб.
+  // Возвращает false, если устройство недоступно; массив сессии иначе.
+  function TuyaLocalSessionOpen33($dev_id, $local_key, $local_ip, $existing_socket = null) {
+   $given = ($existing_socket !== null) && (is_object($existing_socket) || is_resource($existing_socket));
+   if ($given) {
+      // ВАЖНО: без второго аргумента (socket_set_block($sk, true) на Win/PHP7.4
+      // возвращает NULL и НЕ переключает режим)
+      @socket_set_block($existing_socket);
+      @socket_set_option($existing_socket, SOL_SOCKET, SO_RCVTIMEO, array("sec" => 1, "usec" => 0));
+      @socket_set_option($existing_socket, SOL_SOCKET, SO_SNDTIMEO, array("sec" => 2, "usec" => 0));
+      $socket = $existing_socket;
+   } else {
+      $socket = @socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+      if ($socket === false) {
+         DebMes('Device '.$dev_id.'. 3.3: socket_create failed');
+         return false;
+      }
+      @socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, array("sec" => 1, "usec" => 0));
+      @socket_set_option($socket, SOL_SOCKET, SO_SNDTIMEO, array("sec" => 2, "usec" => 0));
+      if (!@socket_connect($socket, $local_ip, 6668)) {
+         $err = socket_last_error($socket);
+         DebMes(date('y-m-d h:i:s') .' ' .socket_strerror($err) . ' '. $local_ip);
+         @socket_close($socket);
+         return false; // устройство офлайн
+      }
+   }
+   return array(
+      'version'   => '3.3',
+      'socket'    => $socket,
+      'key'       => $local_key,
+      'real_key'  => $local_key,
+      'dev_id'    => $dev_id,
+      'ip'        => $local_ip,
+      'alive'     => true,
+      'seqno'     => -1, // первый пакет сессии 3.3 уходит с seqno=0 (проверено зондом: с 1 устройство не отвечает)
+      'dev_seqno' => -1,
+      'last_cmd'  => time(),
+      'push_buffer' => array(),
+   );
+  }
+
+  // Открыть постоянную сессию 3.4: TCP connect + handshake (SESS_KEY_NEG).
+  // $existing_socket - уже подключённый сокет (из пула проб); в этом случае
+  // connect не выполняется, а при ЛЮБОМ неуспехе сокет закрывается здесь.
+  // Возвращает false, если устройство недоступно (сокет не создаётся/не подключается);
+  // массив с alive=false, если соединение есть, но handshake не завершён.
+  function TuyaLocalSessionOpen34($dev_id, $local_key, $local_ip, $existing_socket = null) {
+   $t0 = microtime(true);
+   $real_local_key = $local_key;
+
+   $given = ($existing_socket !== null) && (is_object($existing_socket) || is_resource($existing_socket));
+   if ($given) {
+      // Готовый сокет из пула проб: переводим в блокирующий режим и ставим
+      // те же таймауты, что и для собственного сокета, - handshake от этого зависит.
+      // ВАЖНО: без второго аргумента! socket_set_block($sk, true) на Win/PHP7.4
+      // возвращает NULL и НЕ переключает режим (сокет остаётся неблокирующим)
+      $sb = @socket_set_block($existing_socket);
+      $ro = @socket_set_option($existing_socket, SOL_SOCKET, SO_RCVTIMEO, array("sec" => 1, "usec" => 0));
+      $so = @socket_set_option($existing_socket, SOL_SOCKET, SO_SNDTIMEO, array("sec" => 2, "usec" => 0));
+      
+      $socket = $existing_socket;
+   } else {
+      $socket = @socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+      if ($socket === false) {
+         DebMes('Device '.$dev_id.'. 3.4: socket_create failed');
+         return false;
+      }
+      @socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, array("sec" => 1, "usec" => 0));
+      @socket_set_option($socket, SOL_SOCKET, SO_SNDTIMEO, array("sec" => 2, "usec" => 0));
+
+      if (!@socket_connect($socket, $local_ip, 6668)) {
+         $err = socket_last_error($socket);
+         DebMes(date('y-m-d h:i:s') .' ' .socket_strerror($err) . ' '. $local_ip);
+         @socket_close($socket);
+         return false; // устройство офлайн
+      }
+   }
+
+   
+   $session = array(
+      'version'  => '3.4',
+      'socket'   => $socket,
+      'key'      => '',
+      'real_key' => $real_local_key,
+      'dev_id'   => $dev_id,
+      'ip'       => $local_ip,
+      'alive'    => false,
+      'seqno'    => 2, // handshake использовал seqno 1 (0x03) и 2 (0x05)
+      'dev_seqno' => 0,
+      'last_cmd' => 0,
+   );
+
+   $hexByte = "03";
+   $local_nonce = '0123456789abcdef';
+   $json = '0123456789abcdef';
+
+   $payload = $this->encode_message($json, $local_key, $hexByte, 1);
+
+   $buf = '';
+   for ($i = 0; $i < 3; $i++) {
+      $send = @socket_send($socket, $payload, strlen($payload), 0);
+      $serrno = socket_last_error($socket);
+      socket_clear_error($socket);
+      $buf = $this->socket_read_tuya($socket);
+      $rerrno = socket_last_error($socket);
+      socket_clear_error($socket);
+      
+      if ($buf !== '' && $buf !== false) break;
+      // соединение уже мертво (RST/abort): повторять 0x05 бессмысленно,
+      // не тратим 2 секунды на sleep между заведомо обречёнными попытками
+      if ($send === false or $serrno == 10053 or $serrno == 10054 or $rerrno == 10053 or $rerrno == 10054) {
+         break;
+      }
+      sleep(1);
+   }
+
+   if ($buf === '' || $buf === false) {
+      DebMes('Device '.$dev_id.'. 3.4 handshake: no response');
+      @socket_close($socket);
+      $session['socket'] = null;
+      return $session; // онлайн, но сессии нет
+   }
+
+   
+   $data = bin2hex($buf);
+
+   $payload_offset = (16+4) * 2;
+   $payload_len = hexdec((substr($data, 28, 4))) - 4;
+   $payload = substr($data, $payload_offset, $payload_len*2);
+   $crc = substr($payload, strlen($payload)-8-64, 64);
+   $suffix = substr($payload, strlen($payload)-8, 8);
+   $payload = substr($payload, 0, strlen($payload)-8-64);
+
+   // CRC check
+   $have_crc = hash_hmac('sha256', hex2bin(substr($data, 0, strlen($data)-8-64)), $local_key);
+   if ($have_crc != $crc) {
+      DebMes('Device '.$dev_id.'. Wrong CRC');
+   }
+
+   $dec = openssl_decrypt(hex2bin($payload), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+   if ($dec === false) {
+      DebMes('Device '.$dev_id.'. 3.4 handshake: decrypt failed');
+      @socket_close($socket);
+      $session['socket'] = null;
+      return $session;
+   }
+   $remote_nonce = substr(bin2hex($dec), 0, 32);
+   $hmac_check = hash_hmac('sha256', ($local_nonce), $local_key);
+   $have_hmac = bin2hex(substr($dec, 16, 32));
+   if ($hmac_check != $have_hmac) {
+      DebMes('Device '.$dev_id.'. Wrong HMAC');
+   }
+
+   // Encrypt remote_nonce and send SESS_KEY_NEG_FINISH
+   $rkey_hmac = hash_hmac('sha256', hex2bin($remote_nonce), ($local_key));
+
+   $hexByte = "05";
+   $payload = $this->encode_message(hex2bin($rkey_hmac), $local_key, $hexByte, 2);
+
+   $send = @socket_send($socket, $payload, strlen($payload), 0);
+   if ($send != strlen($payload)) {
+      DebMes(date('y-m-d h:i:s') . ' sended '.$send .' from ' .strlen($payload) . 'ip' . $local_ip);
+   }
+
+   $remote_nonce = hex2bin($remote_nonce);
+
+   $hex_ary = array();
+   for ($i = 0; $i < strlen($local_nonce); $i++) {
+      $hex_ary[] = sprintf("%02X", ord(substr($local_nonce, $i, 1)) ^ ord(substr($remote_nonce, $i, 1)));
+   }
+
+   $session_key = implode('', $hex_ary);
+   $session_key = openssl_encrypt(hex2bin($session_key), 'AES-128-ECB', $real_local_key, OPENSSL_RAW_DATA);
+   $session_key = substr($session_key, 0, 16);
+
+   $session['key'] = $session_key;
+   $session['alive'] = true;
+   $session['last_cmd'] = time();
+   return $session;
+  }
+
+   // Отправка/приём команды в уже открытой сессии 3.4.
+   // Возвращает: статус (string) для STATUS | true для SET | false при ошибке/мёртвой сессии.
+   function TuyaLocalSessionRequest34(&$session, $command, $dps, $cid, $dps12='') {
+    if (!is_array($session) or empty($session['alive']) or empty($session['socket'])) {
+       return false;
+    }
+    $socket = $session['socket'];
+    $local_key = $session['key'];
+
+    if ($command == 'STATUS') {
+       if ($dps12 != '') {
+          $payload_12 = $this->encode_message($dps12, $local_key, "12", $this->tuyaSessionNextSeq($session));
+          $send = @socket_send($socket, $payload_12, strlen($payload_12), 0);
+          if ($send === false or $send != strlen($payload_12)) {
+             $session['alive'] = false;
+             return false;
+          }
+          // Читаем ответ на 0x12 (кадрово, без MSG_WAITALL) и отбрасываем,
+          // как в оригинале; его отсутствие не рвёт сессию - идём дальше к STATUS
+          $buf1 = $this->socket_read_tuya($socket);
+          $this->tuyaSessionObserveSeq($session, $buf1);
+       }
+
+       if ($cid == '') {
+          $json = '{}';
+       } else {
+          $json = '{"cid":"'.$cid.'"}';
+       }
+
+       $hexByte = "10";
+       $payload = $this->encode_message($json, $local_key, $hexByte, $this->tuyaSessionNextSeq($session));
+       $send = @socket_send($socket, $payload, strlen($payload), 0);
+       if ($send === false or $send != strlen($payload)) {
+          $session['alive'] = false;
+          return false;
+       }
+
+       // Читаем кадр статуса. Если кадр не расшифровался - возможно, перед
+       // ответом пришёл push-кадр или мусор: дочитываем ещё до 2 кадров,
+       // прежде чем объявлять сессию мёртвой (иначе push рвал бы сессию)
+       $dec = false;
+       $frame_tries = 0;
+       while ($frame_tries++ < 3) {
+          $buf = $this->socket_read_tuya($socket);
+          if ($buf === false or $buf === '') break; // сокет мёртв - дальнейшее чтение бессмысленно
+          $this->tuyaSessionObserveSeq($session, $buf);
+          $dec = openssl_decrypt(substr($buf, 20, -36), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+          if ($dec !== false) break;
+       }
+       if ($dec === false) {
+          $session['alive'] = false;
+          return false;
+       }
+       // Некоторые прошивки 3.4 ставят перед JSON 15-байтный заголовок версии
+       // "3.4\0\0..." - обрезаем до первой '{'
+       $pos = strpos($dec, '{');
+       if ($pos !== false && $pos > 0) {
+          $dec = substr($dec, $pos);
+       }
+       return $dec;
+
+    } else {
+
+       if ($cid == '') {
+          $json = '3.4'."\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".'{"protocol":5,"t":'.time().',"data":{"dps":'.$dps.'}}';
+       } else {
+          $json = '3.4'."\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".'{"protocol":5,"t":'.time().',"data":{"dps":'.$dps.',"cid":"'.$cid.'"}}';
+       }
+       $hexByte = "0d";
+
+       $payload = $this->encode_message($json, $local_key, $hexByte, $this->tuyaSessionNextSeq($session));
+       $send = @socket_send($socket, $payload, strlen($payload), 0);
+       if ($send === false or $send != strlen($payload)) {
+          $session['alive'] = false;
+          return false;
+       }
+
+       // Читаем и отбрасываем ответ устройства на команду (кадрово)
+       $buf = $this->socket_read_tuya($socket);
+       if ($buf === false or $buf === '') {
+          $session['alive'] = false;
+          return false;
+       }
+       return true;
+    }
+   }
+
+   // Heartbeat 3.4 (команда 0x09, пустой payload): держит сессию живой без
+   // полного опроса статуса. Ответ читается и отбрасывается, чтобы не
+   // рассинхронизировать поток кадров. Таймаут чтения не считается смертью
+   // сессии - устройство может не отвечать на heartbeat.
+   // Возвращает true, если отправка прошла (сессия жива).
+   function TuyaLocalSessionHeartbeat34(&$session) {
+      if (!is_array($session) or empty($session['alive']) or empty($session['socket'])) {
+         return false;
+      }
+      $socket = $session['socket'];
+      $payload = $this->encode_message('', $session['key'], '09', $this->tuyaSessionNextSeq($session));
+      $send = @socket_send($socket, $payload, strlen($payload), 0);
+      if ($send === false or $send != strlen($payload)) {
+         $session['alive'] = false;
+         return false;
+      }
+      $buf = $this->socket_read_tuya($socket);
+      $this->tuyaSessionObserveSeq($session, $buf);
+      if ($buf === false or $buf === '') {
+         // Нет ответа (таймаут или устройство не отвечает на heartbeat) -
+         // это НЕ смерть сессии: живость сокет проверит следующая реальная
+         // команда (ReadPush/Request). Убивать сессию здесь нельзя: коды
+         // таймаута разные на Win (10060) и Linux (EAGAIN), легко ошибиться
+         return true;
+      }
+      $session['last_cmd'] = time();
+      return true;
+   }
+
+   // Открыть постоянную сессию 3.5: TCP connect + handshake (negotiateSessionKey).
+   // Возвращает false, если устройство недоступно (сокет не создаётся/не подключается);
+   // массив с alive=false, если соединение есть, но handshake не завершён.
+   // $existing_socket - уже подключённый сокет (из пула проб): connect пропускается,
+   // при любом неуспехе handshake сокет закрывается здесь.
+   function TuyaLocalSessionOpen35($dev_id, $local_key, $local_ip, $existing_socket = null) {
+    $given = ($existing_socket !== null) && (is_object($existing_socket) || is_resource($existing_socket));
+    if ($given) {
+       // Готовый сокет из пула проб: блокирующий режим + таймауты, как для своего сокета.
+       // ВАЖНО: без второго аргумента (socket_set_block($sk, true) на Win/PHP7.4
+       // возвращает NULL и не переключает режим)
+       @socket_set_block($existing_socket);
+       @socket_set_option($existing_socket, SOL_SOCKET, SO_RCVTIMEO, ["sec" => 2, "usec" => 0]);
+       @socket_set_option($existing_socket, SOL_SOCKET, SO_SNDTIMEO, ["sec" => 2, "usec" => 0]);
+       $sock = $existing_socket;
+    } else {
+       $sock = @socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+       if ($sock === false) {
+          DebMes('Device '.$dev_id.'. 3.5: socket_create failed');
+          return false;
+       }
+       @socket_set_option($sock, SOL_SOCKET, SO_RCVTIMEO, ["sec" => 2, "usec" => 0]);
+       @socket_set_option($sock, SOL_SOCKET, SO_SNDTIMEO, ["sec" => 2, "usec" => 0]);
+
+       if (!@socket_connect($sock, $local_ip, 6668)) {
+          $err = socket_last_error($sock);
+          DebMes(date('y-m-d h:i:s') .' ' .socket_strerror($err) . ' '. $local_ip);
+          @socket_close($sock);
+          return false; // устройство офлайн
+       }
+    }
+
+    $session = array(
+       'version'  => '3.5',
+       'socket'   => $sock,
+       'key'      => '',
+       'real_key' => $local_key,
+       'dev_id'   => $dev_id,
+       'ip'       => $local_ip,
+       'alive'    => false,
+       'seqno'    => 2, // handshake (negotiateSessionKey) использовал seqno 1 и 2
+       'dev_seqno' => 0,
+       'last_cmd' => 0,
+    );
+
+    $sessionKey = $this->negotiateSessionKey($local_key, $dev_id, $sock);
+    if (!$sessionKey) {
+       debmes("Handshake failed. Dev ID=" . $dev_id);
+       @socket_close($sock);
+       $session['socket'] = null;
+       return $session; // онлайн, но сессии нет
+    }
+
+    $session['key'] = $sessionKey;
+    $session['alive'] = true;
+    $session['last_cmd'] = time();
+    return $session;
+   }
+
+   // Отправка/приём команды в уже открытой сессии 3.5.
+   // Возвращает: статус (string) для STATUS | true для SET | false при ошибке/мёртвой сессии.
+   function TuyaLocalSessionRequest35(&$session, $command, $dps, $cid, $dps12='') {
+    if (!is_array($session) or empty($session['alive']) or empty($session['socket'])) {
+       return false;
+    }
+    $sock = $session['socket'];
+    $sessionKey = $session['key'];
+
+    if ($command == 'STATUS') {
+       if ($dps12 != '') {
+          $payload_12 = $this->encodeMessage35($dps12, $sessionKey, 0X12, $this->tuyaSessionNextSeq($session));
+          $send = @socket_send($sock, $payload_12, strlen($payload_12), 0);
+          if ($send === false or $send != strlen($payload_12)) {
+             $session['alive'] = false;
+             return false;
+          }
+          // Читаем ответ на 0x12 (кадрово, без MSG_WAITALL) и отбрасываем,
+          // как в оригинале; его отсутствие не рвёт сессию - идём дальше к STATUS
+          $buf1 = $this->socket_read_tuya35($sock);
+          $this->tuyaSessionObserveSeq($session, $buf1);
+       }
+
+       if ($cid == '') {
+          $json = '{}';
+       } else {
+          $json = '{"cid":"'.$cid.'"}';
+       }
+
+       $hexByte = 0X10;
+       $payload = $this->encodeMessage35($json, $sessionKey, $hexByte, $this->tuyaSessionNextSeq($session));
+       $send = @socket_send($sock, $payload, strlen($payload), 0);
+       if ($send === false or $send != strlen($payload)) {
+          $session['alive'] = false;
+          return false;
+       }
+
+       // Аналогично 3.4: при неудачной расшифровке кадра (push/мусор перед
+       // ответом) дочитываем ещё до 2 кадров, прежде чем убивать сессию
+       $result = false;
+       $frame_tries = 0;
+       while ($frame_tries++ < 3) {
+          $buf = $this->socket_read_tuya35($sock);
+          if ($buf === false) break; // сокет мёртв
+          $this->tuyaSessionObserveSeq($session, $buf);
+          $result = $this->decodeMessage35($buf, $sessionKey);
+          if ($result !== false and $result !== null) break;
+       }
+       if ($result === false or $result === null) {
+          $session['alive'] = false;
+          return false;
+       }
+
+       $res = str_replace("\x00", "", $result);
+       // Некоторые прошивки 3.5 ставят перед JSON 15-байтный заголовок версии
+       // "3.5\0\0..." - после удаления nulls обрезаем до первой '{'
+       $pos = strpos($res, '{');
+       if ($pos !== false && $pos > 0) {
+          $res = substr($res, $pos);
+       }
+       return $res;
+
+    } else {
+
+       if ($cid == '') {
+          $json = '3.5'."\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".'{"protocol":5,"t":'.time().',"data":{"dps":'.$dps.'}}';
+       } else {
+          $json = '3.5'."\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".'{"protocol":5,"t":'.time().',"data":{"dps":'.$dps.',"cid":"'.$cid.'"}}';
+       }
+       $hexByte = 0x0D;
+
+       $payload = $this->encodeMessage35($json, $sessionKey, $hexByte, $this->tuyaSessionNextSeq($session));
+       $send = @socket_send($sock, $payload, strlen($payload), 0);
+       if ($send === false or $send != strlen($payload)) {
+          $session['alive'] = false;
+          return false;
+       }
+
+       // Читаем и отбрасываем ответ устройства на команду (кадрово)
+       $buf = $this->socket_read_tuya35($sock);
+       if ($buf === false) {
+          $session['alive'] = false;
+          return false;
+       }
+       return true;
+    }
+   }
+
+    // Отправка/приём команды в постоянной сессии 3.3.
+  // STATUS: 0x0a (при dps12 сначала 0x12, как в сессиях 3.4/3.5);
+  // ALTSTATUS: 0x0d - повторный запрос null-dps для устройств, отвечающих
+  // на 0x0a текстом 'json obj data unvalid' (RF-пульты и т.п.), $dps - JSON
+  // объекта dps со значениями null, $cid для ребёнка - его MAC;
+  // SET: 0x07, $dps - JSON объекта dps.
+  // Возвращает: статус (string) для STATUS/ALTSTATUS | true для SET |
+  // false при ошибке отправки/мёртвой сессии.
+  // Push-кадры (cmd 0x08), встретившиеся перед ответом, расшифровываются
+  // (offset 35) и складываются в $session['push_buffer'] для ReadPush.
+  function TuyaLocalSessionRequest33(&$session, $command, $dps, $cid, $dps12='') {
+   if (!is_array($session) or empty($session['alive']) or empty($session['socket'])) {
+      return false;
+   }
+   $socket = $session['socket'];
+   $local_key = $session['key'];
+   $dev_id = isset($session['dev_id']) ? $session['dev_id'] : '';
+
+   if ($command == 'STATUS') {
+      if ($dps12 != '') {
+         $payload_12 = $this->encode_message33($dps12, $local_key, '12', $this->tuyaSessionNextSeq($session), false);
+         $send = @socket_send($socket, $payload_12, strlen($payload_12), 0);
+         if ($send === false or $send != strlen($payload_12)) {
+            $session['alive'] = false;
+            return false;
+         }
+         $buf1 = $this->socket_read_tuya($socket);
+         $this->tuyaSessionObserveSeq($session, $buf1);
+      }
+
+      if ($cid == '') {
+         $json = '{"gwId":"'.$dev_id.'","devId":"'.$dev_id.'"}';
+      } else {
+         $json = '{"cid":"'.$cid.'"}';
+      }
+      $payload = $this->encode_message33($json, $local_key, '0a', $this->tuyaSessionNextSeq($session), false);
+      $send = @socket_send($socket, $payload, strlen($payload), 0);
+      if ($send === false or $send != strlen($payload)) {
+         $session['alive'] = false;
+         return false;
+      }
+
+      $dec = false;
+      $frame_tries = 0;
+      while ($frame_tries++ < 3) {
+         $buf = $this->socket_read_tuya($socket);
+         if ($buf === false or $buf === '') break; // сокет мёртв
+         $this->tuyaSessionObserveSeq($session, $buf);
+         $cmd = (strlen($buf) >= 12) ? unpack('N', substr($buf, 8, 4))[1] : 0;
+         if ($cmd == 8) {
+            $push_dec = openssl_decrypt(substr($buf, 35, -8), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+            if ($push_dec !== false && $push_dec !== '') {
+               if (!isset($session['push_buffer']) or !is_array($session['push_buffer'])) $session['push_buffer'] = array();
+               $session['push_buffer'][] = $push_dec;
+            }
+            continue; // это push, а не ответ на STATUS - читаем дальше
+         }
+         $dec = openssl_decrypt(substr($buf, 20, -8), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+         if ($dec !== false) break;
+      }
+      if ($dec === false) {
+         $session['alive'] = false;
+         return false;
+      }
+      $pos = strpos($dec, '{');
+      if ($pos !== false && $pos > 0) {
+         $dec = substr($dec, $pos);
+      }
+      return $dec;
+
+   } elseif ($command == 'ALTSTATUS') {
+      if ($cid == '') {
+         $json = '{"devId":"'.$dev_id.'","uid":"","t":"'.time().'","dps":'.$dps.'}';
+      } else {
+         $json = '{"dps":'.$dps.',"t":"'.time().'","cid":"'.$cid.'"}';
+      }
+      $payload = $this->encode_message33($json, $local_key, '0d', $this->tuyaSessionNextSeq($session), true);
+      $send = @socket_send($socket, $payload, strlen($payload), 0);
+      if ($send === false or $send != strlen($payload)) {
+         $session['alive'] = false;
+         return false;
+      }
+      $dec = false;
+      $frame_tries = 0;
+      while ($frame_tries++ < 3) {
+         $buf = $this->socket_read_tuya($socket);
+         if ($buf === false or $buf === '') break;
+         $this->tuyaSessionObserveSeq($session, $buf);
+         $cmd = (strlen($buf) >= 12) ? unpack('N', substr($buf, 8, 4))[1] : 0;
+         if ($cmd == 8) {
+            $push_dec = openssl_decrypt(substr($buf, 35, -8), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+            if ($push_dec !== false && $push_dec !== '') {
+               if (!isset($session['push_buffer']) or !is_array($session['push_buffer'])) $session['push_buffer'] = array();
+               $session['push_buffer'][] = $push_dec;
+            }
+            continue;
+         }
+         // ответ на 0x0d идёт с префиксом "3.3\0.." - payload со смещения 35.
+         // Часть устройств (RF-пульты) отвечает коротким пустым ACK (28 байт,
+         // без dps) - это успешный пустой результат, а не смерть сессии
+         if (strlen($buf) < 43) {
+            $dec = '';
+            break;
+         }
+         $dec = openssl_decrypt(substr($buf, 35, -8), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+         if ($dec !== false) break;
+      }
+      if ($dec === false) {
+         $session['alive'] = false;
+         return false;
+      }
+      return $dec;
+
+   } else {
+      // SET (0x07)
+      if ($cid == '') {
+         $json = '{"gwId":"'.$dev_id.'","devId":"'.$dev_id.'", "t": "'.time().'", "dps": '.$dps.'}';
+      } else {
+         $json = '{"dps":'.$dps.',"cid":"'.$cid.'","t":'.time().'}';
+      }
+      $payload = $this->encode_message33($json, $local_key, '07', $this->tuyaSessionNextSeq($session), true);
+      $send = @socket_send($socket, $payload, strlen($payload), 0);
+      if ($send === false or $send != strlen($payload)) {
+         $session['alive'] = false;
+         return false;
+      }
+      // Читаем кадр-подтверждение (cmd 0x07, пустой payload); устройство
+      // может и не отвечать - отсутствие ACK не ошибка, команда отправлена
+      $buf = $this->socket_read_tuya($socket);
+      $this->tuyaSessionObserveSeq($session, $buf);
+      if ($buf !== false && $buf !== '' && strlen($buf) >= 12 && unpack('N', substr($buf, 8, 4))[1] == 8) {
+         $push_dec = openssl_decrypt(substr($buf, 35, -8), 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+         if ($push_dec !== false && $push_dec !== '') {
+            if (!isset($session['push_buffer']) or !is_array($session['push_buffer'])) $session['push_buffer'] = array();
+            $session['push_buffer'][] = $push_dec;
+         }
+      }
+      $session['last_cmd'] = time();
+      return true;
+   }
+  }
+
+  // Heartbeat 3.3 (команда 0x09, пустой payload, без префикса "3.3\0.."):
+  // держит постоянное соединение с устройством 3.3 живым между опросами.
+  // Ответ (cmd 0x09) читается и отбрасывается; его отсутствие (таймаут)
+  // не считается смертью сессии - живость проверит следующая команда.
+  function TuyaLocalSessionHeartbeat33(&$session) {
+   if (!is_array($session) or empty($session['alive']) or empty($session['socket'])) {
+      return false;
+   }
+   $socket = $session['socket'];
+   $payload = $this->encode_message33('', $session['key'], '09', $this->tuyaSessionNextSeq($session), false);
+   $send = @socket_send($socket, $payload, strlen($payload), 0);
+   if ($send === false or $send != strlen($payload)) {
+      $session['alive'] = false;
+      return false;
+   }
+   $buf = $this->socket_read_tuya($socket);
+   $this->tuyaSessionObserveSeq($session, $buf);
+   if ($buf !== false && $buf !== '' && strlen($buf) >= 12 && unpack('N', substr($buf, 8, 4))[1] == 8) {
+      $push_dec = openssl_decrypt(substr($buf, 35, -8), 'AES-128-ECB', $session['key'], OPENSSL_RAW_DATA);
+      if ($push_dec !== false && $push_dec !== '') {
+         if (!isset($session['push_buffer']) or !is_array($session['push_buffer'])) $session['push_buffer'] = array();
+         $session['push_buffer'][] = $push_dec;
+      }
+   }
+   $session['last_cmd'] = time();
+   return true;
+  }
+
+   function TuyaLocalMsg34($command, $dev_id, $local_key, $local_ip, $dps, $cid, $dps12='') {
    $real_local_key = $local_key;
 
    $hexByte="03";
@@ -1061,7 +1830,7 @@ class tuya extends module
          $payload_12 = $this->encode_message($dps12, $local_key, "12", $sequenceN);   
          $send=socket_send($socket, $payload_12, strlen($payload_12), 0); 
          $buf1 = '';
-         $reciv=socket_recv ( $socket , $buf1 , 2048, MSG_WAITALL); 
+         $buf1 = $this->socket_read_tuya($socket); 
          $result = substr($buf1, 20, -36);
          $result = openssl_decrypt($result, 'AES-128-ECB', ($local_key), OPENSSL_RAW_DATA);
          //debmes('3.4 12 add receiv '.$result);
@@ -1118,26 +1887,81 @@ class tuya extends module
 
   }
 
+  // Приём кадра протоколов 3.1/3.3/3.4 (полное кадрирование):
+  // 1) читаем заголовок 16 байт (префикс 000055aa + команда + длина в байтах 12-15),
+  // 2) высчитываем длину кадра по заголовку,
+  // 3) дочитываем остаток кадра (payload + CRC/HMAC + suffix).
+  // Возвращает полный кадр или false при таймауте/обрыве/повреждённом кадре.
   function socket_read_tuya($socket) {
-   // 1. Читаем заголовок (16 байт)
-   $header = socket_read($socket, 16);
-   if (!$header) return false;
-   
-   // 2. Извлекаем длину (она находится в байтах 12-15)
-   // Формат 'N' - unsigned long 32 bit, big endian
-   $len_hex = bin2hex(substr($header, 12, 4));
-   $payload_len = hexdec($len_hex);
-   
-   // 3. Читаем тело пакета (payload + HMAC + suffix)
+   // 1. Читаем заголовок (16 байт), дожидаясь полной шапки
+   $header = '';
+   while (strlen($header) < 16) {
+      $chunk = @socket_read($socket, 16 - strlen($header));
+      if ($chunk === false || $chunk === '') return false; // таймаут или обрыв
+      $header .= $chunk;
+   }
+
+   // 2. Проверка префикса 0x000055aa и расчёт длины кадра
+   // (байты 12-15, формат N - unsigned long 32 bit, big endian)
+   if (bin2hex(substr($header, 0, 4)) != "000055aa") return false; // поток рассинхронизирован
+   $payload_len = unpack("N", substr($header, 12, 4))[1];
+   if ($payload_len <= 0 || $payload_len > 65536) return false; // повреждённый кадр
+
+   // 3. Читаем остаток кадра (payload + CRC/HMAC + suffix), дожидаясь всех байт
    $body = "";
    while (strlen($body) < $payload_len) {
-       $chunk = socket_read($socket, $payload_len - strlen($body));
-       if (!$chunk) break;
-       $body .= $chunk;
+      $chunk = @socket_read($socket, $payload_len - strlen($body));
+      if ($chunk === false || $chunk === '') return false; // недочитали кадр - сессия мертва
+      $body .= $chunk;
    }
-   
+
    return $header . $body;
-}
+  }
+
+  // Приём кадра протокола 3.5: заголовок 18 байт, длина в байтах 14-17,
+  // затем дочитываем остаток кадра (iv + ciphertext + tag + suffix)
+  function socket_read_tuya35($socket) {
+   // 1. Заголовок (18 байт)
+   $header = '';
+   while (strlen($header) < 18) {
+      $chunk = @socket_read($socket, 18 - strlen($header));
+      if ($chunk === false || $chunk === '') return false;
+      $header .= $chunk;
+   }
+
+   // 2. Магия 0x00006699 и длина кадра
+   $magic = unpack('N', substr($header, 0, 4))[1];
+   if ($magic != 26265) return false; // 0x00006699
+   $len = unpack('N', substr($header, 14, 4))[1];
+   if ($len < 28 || $len > 65536) return false; // повреждённый кадр
+
+   // 3. Полный кадр = len + 22 байт, заголовок прочитан (18), остаток = len + 4
+   $rest = $len + 4;
+   $body = '';
+   while (strlen($body) < $rest) {
+      $chunk = @socket_read($socket, $rest - strlen($body));
+      if ($chunk === false || $chunk === '') return false;
+      $body .= $chunk;
+   }
+
+   return $header . $body;
+  }
+
+  // Ожидание кадра 3.5 с таймаутом: сначала select, затем чтение кадра.
+  // Возвращает: кадр (string) | false (таймаут, данных нет) | null (ошибка сокета/обрыв)
+  function tuyaWaitFrame35($socket, $timeout) {
+   $read = array($socket);
+   $write = array();
+   $except = array();
+   $sec = (int)$timeout;
+   $usec = (int)(($timeout - $sec) * 1000000);
+   $n = @socket_select($read, $write, $except, $sec, $usec);
+   if ($n === false) return null; // ошибка select
+   if ($n === 0) return false;    // таймаут - данных нет
+   $frame = $this->socket_read_tuya35($socket);
+   if ($frame === false) return null; // обрыв или повреждённый кадр
+   return $frame;
+  }
 
 
   function tuyaLocalMsg35($command, $dev_id, $local_key, $local_ip, $dps, $cid, $dps12='') {
@@ -1161,7 +1985,7 @@ class tuya extends module
          $payload_12 = $this->encodeMessage35($dps12, $sessionKey, 0X12, $sequenceN);   
          $send = socket_send($sock, $payload_12, strlen($payload_12), 0); 
          $buf1 = '';
-         $reciv=socket_recv ( $sock , $buf1 , 2048, MSG_WAITALL); 
+         $buf1 = $this->socket_read_tuya35($sock); 
          $result = $this->decodeMessage35($buf1, $sessionKey);
          $sequenceN=4; 
       } 
@@ -1182,7 +2006,7 @@ class tuya extends module
       
       $send=socket_send($sock, $payload, strlen($payload), 0);
          
-      $reciv=socket_recv ($sock , $buf, 2048, MSG_WAITALL);
+      $buf = $this->socket_read_tuya35($sock);
       
       $result = $this->decodeMessage35($buf, $sessionKey);
 
@@ -1205,7 +2029,7 @@ class tuya extends module
 
       $send = socket_send($sock, $payload, strlen($payload), 0);
 
-      $reciv = socket_recv ( $sock, $buf, 2048, MSG_WAITALL);
+      $buf = $this->socket_read_tuya35($sock);
 
    } 
 
@@ -1227,8 +2051,14 @@ class tuya extends module
 
    // Шаг 2: получение remote_nonce + HMAC
    $buf = '';
-   socket_recv($sock, $buf, 2048, MSG_WAITALL);
+   $buf = $this->socket_read_tuya35($sock);
    $decrypted = $this->decodeMessage35($buf, $local_key);
+   
+   socket_clear_error($sock);
+   if ($decrypted === false or $decrypted === null) {
+      debmes("Handshake decrypt failed. Dev ID = " . $dev_id);
+      return '';
+   }
    $remoteNonce = substr($decrypted, 4, 16);
    $hmacReceived = substr($decrypted, 20, 32);
    $hmacExpected = hash_hmac('sha256', $localNonce, $local_key, true);
@@ -1262,22 +2092,18 @@ class tuya extends module
 
 
   function encode_message($json, $local_key, $hexByte, $seqno) {
-   $prefix="000055aa00000000000000";
-   $prefix="000055aa0000000".$seqno."000000";
    $suffix="0000aa55";
    
       
    $json_payload=openssl_encrypt($json, 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
    
-   $postfix_payload = hex2bin(bin2hex($json_payload) . $suffix);
-   $postfix_payload_hex_len = dechex(strlen($json_payload)+36);
+   $payload_len = strlen($json_payload) + 36; // payload + 32 байта HMAC + 4 байта suffix
    
    
-   if (strlen($postfix_payload_hex_len)>2) {
-      $buffer = hex2bin($prefix . $hexByte . '00000' . $postfix_payload_hex_len.bin2hex($json_payload) ) ;
-   } else { 
-      $buffer = hex2bin($prefix . $hexByte . '000000' . $postfix_payload_hex_len . bin2hex($json_payload)) ;
-   }
+   // 16-байтовый заголовок собираем бинарно через pack('N', ...): seqno
+   // корректен при ЛЮБЫХ значениях (старая hex-склейка ломалась уже при >=10)
+   $header = pack('N', 0x000055aa) . pack('N', (int)$seqno) . pack('N', hexdec($hexByte)) . pack('N', $payload_len);
+   $buffer = $header . $json_payload;
    $buffer=bin2hex($buffer);
 
    $buffer1=strtoupper(($buffer));
@@ -1293,7 +2119,24 @@ class tuya extends module
 
  }
 
-  function encodeMessage35($json, $key, $cmd, $seq) {
+     // Кадр 3.3 для постоянной сессии: заголовок 16 байт собирается через
+   // pack('N',...) с настоящим seqno (в одноразовом TuyaLocalEncrypt поле
+   // seqno всегда нулевое), CRC32 вместо HMAC, suffix 0000aa55.
+   // $with_prefix=true добавляет 15-байтный префикс "3.3\0.." перед
+   // шифрованным payload (нужен командам SET 0x07 и ALTSTATUS 0x0d,
+   // не нужен STATUS 0x0a, 0x12 и HEART_BEAT 0x09).
+   function encode_message33($json, $local_key, $hexByte, $seqno, $with_prefix=false) {
+    $json_payload = openssl_encrypt($json, 'AES-128-ECB', $local_key, OPENSSL_RAW_DATA);
+    if ($with_prefix) {
+       $json_payload = hex2bin("332E33" . str_repeat("00", 12)) . $json_payload;
+    }
+    $payload_len = strlen($json_payload) + 8; // crc32(4) + suffix(4)
+    $header = pack('N', 0x000055aa) . pack('N', (int)$seqno) . pack('N', hexdec($hexByte)) . pack('N', $payload_len);
+    $hex_crc = str_pad(dechex(crc32($header . $json_payload)), 8, "0", STR_PAD_LEFT);
+    return $header . $json_payload . hex2bin(substr($hex_crc, -8)) . pack('N', 0x0000aa55);
+   }
+
+   function encodeMessage35($json, $key, $cmd, $seq) {
 
       //$iv = str_pad(substr((string)(time() * 1000), 0, 12), 12, "\0", STR_PAD_RIGHT);
       $iv = hex2bin('31373539393636363737312e');
@@ -1323,24 +2166,23 @@ class tuya extends module
    //socket_set_option($socket, SOL_SOCKET, TCP_NODELAY, 1);
 
    $buf='';
-   
-   if (socket_connect($socket, $local_ip, 6668)) {
-    for ($i=0;$i<3;$i++) {
-     $send=socket_send($socket, $payload, strlen($payload), 0);
-     if ($send!=strlen($payload)) {
-       //debmes( date('y-m-d h:i:s') . ' sended '.$send .' from ' .strlen($payload) . 'ip' . $local_ip);
-     }
-     $reciv=socket_recv ( $socket , $buf , 2048 ,0);
-     //debmes( date('y-m-d h:i:s') . ' recived '.strlen($buf));
-     if ($buf!='') break;
-     sleep(1);
-    }
 
-   } else {  
-    $err = socket_last_error($socket); 
+   if (socket_connect($socket, $local_ip, 6668)) {
+    $send=socket_send($socket, $payload, strlen($payload), 0);
+    if ($send!=strlen($payload)) {
+      //debmes( date('y-m-d h:i:s') . ' sended '.$send .' from ' .strlen($payload) . 'ip' . $local_ip);
+    }
+    // Кадровое чтение ответа: заголовок 16 байт, расчёт длины по заголовку,
+    // затем дочитывание остатка кадра. Никаких socket_recv(2048) и sleep().
+    $buf = $this->socket_read_tuya($socket);
+    if ($buf === false) $buf = '';
+    //debmes( date('y-m-d h:i:s') . ' recived '.strlen($buf));
+
+   } else {
+    $err = socket_last_error($socket);
     echo date('y-m-d h:i:s') .' ' .socket_strerror($err) . ' '. $local_ip ."\n";
    }
- 
+
    socket_close($socket);
    return $buf;
   }
@@ -2455,6 +3297,28 @@ class tuya extends module
    }
 
 
+   // Очередь локальных команд управления (tuqueue): propertySetHandle только
+   // ставит команду в очередь, а отправляет её цикл cycle_local_tuya - в ту же
+   // постоянную сессию, которой устройство опрашивается (статус и управление
+   // в одном соединении, без второго TCP-коннекта на каждую команду).
+   // Возвращает true при успешной постановке в очередь.
+   function TuyaQueueEnqueue($device_id, $dps, $cid='') {
+      static $ready = false;
+      if (!$ready) {
+         SQLExec("CREATE TABLE IF NOT EXISTS tuqueue (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, device_id INT UNSIGNED NOT NULL, dps VARCHAR(2048) NOT NULL, cid VARCHAR(128) NOT NULL DEFAULT '', created INT UNSIGNED NOT NULL DEFAULT 0, processed TINYINT NOT NULL DEFAULT 0, KEY(device_id), KEY(processed)) ENGINE=InnoDB DEFAULT CHARSET=utf8");
+         $ready = true;
+      }
+      $rec = array(
+         'device_id' => (int)$device_id,
+         'dps'       => $dps,
+         'cid'       => $cid,
+         'created'   => time(),
+         'processed' => 0,
+      );
+      $res = SQLInsert('tuqueue', $rec);
+      return !empty($res);
+   }
+
    function propertySetHandle($object, $property, $value) {
 
     $properties = SQLSelect("SELECT tucommands.*, tudevices.TUYA_VER, tudevices.DEV_ID,tudevices.CONTROL,tudevices.STATUS, tudevices.LOCAL_KEY,tudevices.DEV_IP,tudevices.TYPE,tudevices.MESH_ID,tudevices.GID_ID,tudevices.MAC,tudevices.UUID FROM tucommands LEFT JOIN tudevices ON tudevices.ID=tucommands.DEVICE_ID WHERE tucommands.LINKED_OBJECT LIKE '".DBSafe($object)."' AND tucommands.LINKED_PROPERTY LIKE '".DBSafe($property)."'");
@@ -2534,7 +3398,10 @@ class tuya extends module
       
       if (strlen($properties[0]['MESH_ID'])==0) {
          //debmes('Tuya: dps=' .$dps);
-         $this->TuyaLocalMsg('SET',$dev_id,$properties[0]['LOCAL_KEY'],$properties[0]['DEV_IP'],$dps,'', $properties[0]['TUYA_VER']);
+         // в очередь цикла: отправит постоянная сессия устройства
+          if (!$this->TuyaQueueEnqueue((int)$properties[0]['DEVICE_ID'], $dps, '')) {
+             $this->TuyaLocalMsg('SET',$dev_id,$properties[0]['LOCAL_KEY'],$properties[0]['DEV_IP'],$dps,'', $properties[0]['TUYA_VER']);
+          }
       } else {
          $gw=SQLSelectOne("SELECT * FROM tudevices WHERE DEV_ID='" .$properties[0]['MESH_ID']."'");
          if ($gw['TUYA_VER'] == '3.3') {
@@ -2543,7 +3410,10 @@ class tuya extends module
             $cid = $properties[0]['UUID'];
             $dev_id = $gw["DEV_ID"];
          }
-         $this->TuyaLocalMsg('SET',$dev_id,$gw['LOCAL_KEY'],$gw['DEV_IP'],$dps,$cid,$gw['TUYA_VER']);
+         // в очередь цикла: отправит постоянная сессия шлюза
+          if (!$this->TuyaQueueEnqueue((int)$properties[0]['DEVICE_ID'], $dps, $cid)) {
+             $this->TuyaLocalMsg('SET',$dev_id,$gw['LOCAL_KEY'],$gw['DEV_IP'],$dps,$cid,$gw['TUYA_VER']);
+          }
       }
      }
      
@@ -2576,7 +3446,9 @@ class tuya extends module
          
       } 
 	   
-      $rec = SQLSelectOne("SHOW TABLES LIKE 'tucommands';" );
+      SQLExec("CREATE TABLE IF NOT EXISTS tuqueue (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, device_id INT UNSIGNED NOT NULL, dps VARCHAR(2048) NOT NULL, cid VARCHAR(128) NOT NULL DEFAULT '', created INT UNSIGNED NOT NULL DEFAULT 0, processed TINYINT NOT NULL DEFAULT 0, KEY(device_id), KEY(processed)) ENGINE=InnoDB DEFAULT CHARSET=utf8");
+
+       $rec = SQLSelectOne("SHOW TABLES LIKE 'tucommands';" );
       if ($rec) {
          $table='tucommands';
          $fields = SQLSelect("SHOW FIELDS FROM `$table`;");
