@@ -1224,7 +1224,7 @@ class tuya extends module
       if ($buf !== '' && $buf !== false) break;
       // соединение уже мертво (RST/abort): повторять 0x05 бессмысленно,
       // не тратим 2 секунды на sleep между заведомо обречёнными попытками
-      if ($send === false or $serrno == 10053 or $serrno == 10054 or $rerrno == 10053 or $rerrno == 10054) {
+      if ($send === false or $serrno == 10053 or $serrno == 10054 or $serrno == 10061 or $serrno == 104 or $serrno == 32 or $serrno == 111 or $rerrno == 10053 or $rerrno == 10054 or $rerrno == 10061 or $rerrno == 104 or $rerrno == 32 or $rerrno == 111) {
          break;
       }
       sleep(1);
@@ -1274,8 +1274,16 @@ class tuya extends module
    $payload = $this->encode_message(hex2bin($rkey_hmac), $local_key, $hexByte, 2);
 
    $send = @socket_send($socket, $payload, strlen($payload), 0);
-   if ($send != strlen($payload)) {
-      DebMes(date('y-m-d h:i:s') . ' sended '.$send .' from ' .strlen($payload) . 'ip' . $local_ip);
+   if ($send === false or $send != strlen($payload)) {
+      // Соединение уже мертво (устройство сбросило его после 0x03): продолжать
+      // с мёртвым сокетом нельзя - каждая такая сессия оплачивалась таймаутами
+      // чтения на STATUS/heartbeat и замедляла весь цикл. Закрываем сразу.
+      $serr = socket_last_error($socket);
+      socket_clear_error($socket);
+      DebMes(date('y-m-d h:i:s') . ' Device '.$dev_id.'. 3.4 handshake: SESS_KEY_NEG_FINISH send failed, sended '.var_export($send, true).' from '.strlen($payload).' errno='.$serr.' ip'.$local_ip);
+      @socket_close($socket);
+      $session['socket'] = null;
+      return $session; // alive=false: онлайн по TCP, но сессии нет
    }
 
    $remote_nonce = hex2bin($remote_nonce);
@@ -1806,8 +1814,11 @@ class tuya extends module
    
    $send=socket_send($socket, $payload, strlen($payload), 0);
 
-   if ($send!=strlen($payload)) {
-      DebMes ( date('y-m-d h:i:s') . ' sended '.$send .' from ' .strlen($payload) . 'ip' . $local_ip);
+   if ($send === false or $send!=strlen($payload)) {
+      // соединение мертво - дальше продолжать нечего, не платим таймаутами чтения
+      DebMes ( date('y-m-d h:i:s') . ' Device '.$dev_id.'. 3.4 handshake: SESS_KEY_NEG_FINISH send failed, sended '.var_export($send, true).' from ' .strlen($payload) . ' ip' . $local_ip);
+      @socket_close($socket);
+      return false;
    }
       
    
@@ -2047,7 +2058,11 @@ class tuya extends module
    $aad = substr($header, 4);
    $encrypted = openssl_encrypt($localNonce, 'aes-128-gcm', $local_key, OPENSSL_RAW_DATA, $iv, $tag, $aad, 16);
    $packet = $header . $iv . $encrypted . $tag . pack("N", 0x00009966);
-   socket_send($sock, $packet, strlen($packet), 0);
+   $send1 = @socket_send($sock, $packet, strlen($packet), 0);
+   if ($send1 === false or $send1 != strlen($packet)) {
+      debmes("Handshake send failed. Dev ID = " . $dev_id);
+      return '';
+   }
 
    // Шаг 2: получение remote_nonce + HMAC
    $buf = '';
@@ -2077,7 +2092,13 @@ class tuya extends module
    $aad3 = substr($header3, 4);
    $encrypted3 = openssl_encrypt($rkeyHmac, 'aes-128-gcm', $local_key, OPENSSL_RAW_DATA, $iv3, $tag3, $aad3, 16);
    $packet3 = $header3 . $iv3 . $encrypted3 . $tag3 . pack("N", 0x00009966);
-   socket_send($sock, $packet3, strlen($packet3), 0);
+   $send3 = @socket_send($sock, $packet3, strlen($packet3), 0);
+   if ($send3 === false or $send3 != strlen($packet3)) {
+      // сокет мёртв: не помечаем сессию живой, иначе STATUS/heartbeat
+      // оплатятся таймаутами чтения на каждом цикле
+      debmes("Handshake finish send failed. Dev ID = " . $dev_id);
+      return '';
+   }
 
    // Генерация sessionKey
    $xored = '';
