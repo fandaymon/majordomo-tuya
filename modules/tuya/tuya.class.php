@@ -2372,12 +2372,42 @@ class tuya extends module
       $pairs['sign'] = hash_hmac('sha256',$strToSign,$keyHmac);
       $result='';
 
-      $result = getURL($endpoint . '?'.  http_build_query($pairs),0);
+      $result = $this->TuyaHttpGet($endpoint . '?' . http_build_query($pairs), $options['action']);
 
       return $result;
 
    }
    
+
+   // Retry only if the request was not sent, otherwise a command could run twice
+   function TuyaHttpGet($url, $action) {
+      $curl_options = [
+         CURLOPT_RETURNTRANSFER => true,
+         CURLOPT_CONNECTTIMEOUT => 4,
+         CURLOPT_TIMEOUT        => 15,
+         CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V4,
+      ];
+      if (defined('USE_PROXY') && USE_PROXY != '') {
+         $curl_options[CURLOPT_PROXY] = USE_PROXY;
+         if (defined('USE_PROXY_AUTH') && USE_PROXY_AUTH != '') {
+            $curl_options[CURLOPT_PROXYUSERPWD] = USE_PROXY_AUTH;
+         }
+      }
+
+      for ($i = 1; $i <= 3; $i++) {
+         $ch = curl_init($url);
+         curl_setopt_array($ch, $curl_options);
+         $res   = curl_exec($ch);
+         $error = curl_error($ch);
+         $sent  = curl_getinfo($ch, CURLINFO_PRETRANSFER_TIME) > 0;
+         curl_close($ch);
+         if ($res !== false) return $res;
+         if ($sent || $i == 3) break;
+         usleep(500000);
+      }
+      DebMes("$action: $error, attempts: $i", 'tuya_error');
+      return '';
+   }
 
    function Tuya_mobileHash($hash) {
     $preHash = md5($hash);
@@ -2440,6 +2470,8 @@ class tuya extends module
     $result=json_decode($apiResult , true);
 
     $sc=array();
+
+    if (empty($result['result'])) return $sc;
 
     foreach ($result['result'] as $scheme) {
          foreach (json_decode($scheme['schemaInfo']['schema'], true) as $dp) {
@@ -2520,6 +2552,8 @@ class tuya extends module
                                              'requiresSID'=> 1]);
 	  
          $result=json_decode($apiResult , true);
+
+         if (empty($result['result'])) continue;
 
          foreach ($result['result'] as $device) {
 	  
@@ -2640,6 +2674,8 @@ class tuya extends module
                                           'requiresSID'=> 1]);
       $result=json_decode($apiResult , true);
 
+      if (empty($result['result'])) return;
+
       foreach ( $result['result'] as $home) {
          $gid= $home['groupId'];
          $sc=$this ->Tuya_Web_Scheme($gid);
@@ -2648,6 +2684,8 @@ class tuya extends module
                                              'requiresSID'=> 1]);
 
          $result=json_decode($apiResult , true);
+         if (empty($result['result'])) continue;
+
          foreach ( $result['result'] as $device) {
 
             $rec=SQLSelectOne('select * from tudevices where DEV_ID="'.$device['devId'].'"');
